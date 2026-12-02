@@ -655,7 +655,7 @@ function repairProgramWeightsFromHistory(appState) {
     const day = appState.workout_days?.find((item) => item.id === session.workoutDayId)
       || appState.workout_days?.find((item) => item.title === session.dayTitle);
     if (!day) return;
-    const sessionExercises = (appState.workout_session_exercises || []).filter((item) => item.sessionId === session.id && !item.skipped);
+    const sessionExercises = (appState.workout_session_exercises || []).filter((item) => item.sessionId === session.id && !item.skipped && !item.temporaryReplacement);
     sessionExercises.forEach((sessionExercise) => {
       const plan = day.exercises.find((item) => item.exerciseId === sessionExercise.exerciseId);
       if (!plan) return;
@@ -1067,6 +1067,7 @@ function renderActiveExercise(item) {
         <button class="ghost" data-action="skip-exercise" data-id="${item.id}">${item.skipped ? "Вернуть" : "Пропустить"}</button>
       </div>
       <p>${ex.technique}</p>
+      ${renderSessionReplacement(item)}
       <div class="set-table ${item.skipped ? "hide-small" : ""}">
         <div class="set-row header">
           <span>#</span><span>План кг</span><span>Факт кг</span><span>План</span><span>Факт</span><span>✓</span>
@@ -1100,6 +1101,49 @@ function renderSetRow(exerciseId, set, index) {
       <button class="check ${set.done ? "done" : ""}" data-action="toggle-set" data-id="${exerciseId}" data-set="${set.id}">✓</button>
     </div>
   `;
+}
+
+function replacementGroup(exercise) {
+  const primary = String(exercise?.muscle || "").split("/")[0].trim();
+  return ({"ноги": "квадрицепс", "плечи": "передняя дельта", "ягодицы": "задняя цепь"})[primary] || primary;
+}
+
+function sessionReplacementOptions(item) {
+  const group = replacementGroup(exerciseById(item.exerciseId));
+  const used = new Set(activeSession.exercises.filter(other => other.id !== item.id).map(other => other.exerciseId));
+  return state.exercises.filter(ex => replacementGroup(ex) === group && !used.has(ex.id));
+}
+
+function renderSessionReplacement(item) {
+  const options = sessionReplacementOptions(item);
+  return `<div class="field">
+    <label for="replacement-${item.id}">Упражнение на сегодня</label>
+    <select id="replacement-${item.id}" data-action="replace-session-exercise" data-id="${item.id}">
+      ${options.map(ex => `<option value="${ex.id}" ${ex.id === item.exerciseId ? "selected" : ""}>${escapeHtml(ex.name)} · ${escapeHtml(ex.equipment)}</option>`).join("")}
+    </select>
+    ${item.temporaryReplacement ? `<p class="muted-note">Замена на одну тренировку</p>` : ""}
+  </div>`;
+}
+
+function replaceSessionExercise(itemId, exerciseId) {
+  const item = activeSession?.exercises.find(ex => ex.id === itemId);
+  if (!item || exerciseId === item.exerciseId) return;
+  if (!sessionReplacementOptions(item).some(ex => ex.id === exerciseId)) return;
+  const pending = item.sets.filter(set => !set.done);
+  if (!pending.length) { window.alert("Все подходы выполнены. Добавь подход для замены упражнения."); render(); return; }
+  const completed = item.sets.filter(set => set.done);
+  const target = completed.length ? { ...item, id: crypto.randomUUID(), sets: pending, comment: "" } : item;
+  if (completed.length) {
+    item.sets = completed;
+    activeSession.exercises.splice(activeSession.exercises.indexOf(item) + 1, 0, target);
+  }
+  const previous = exerciseById(item.exerciseId);
+  Object.assign(target, { exerciseId, temporaryReplacement: true, skipped: false, rpe: 7 });
+  target.comment = `${target.comment ? target.comment + "; " : ""}Временная замена: ${previous.name}`;
+  // Loads are not transferable between different machines or movements.
+  target.sets = pending.map(set => ({ ...set, id: crypto.randomUUID(), plannedWeight: 0, actualWeight: 0, done: false }));
+  activeRestTimer = null;
+  render();
 }
 
 function renderProgram() {
@@ -1581,7 +1625,7 @@ function bindEvents() {
 
   document.querySelectorAll("[data-action]").forEach((element) => {
     const action = element.dataset.action;
-    if (["select-workout-day", "change-frequency"].includes(action)) {
+    if (["select-workout-day", "change-frequency", "replace-session-exercise"].includes(action)) {
       element.addEventListener("change", handleAction);
     } else if (["update-set", "set-rpe", "set-comment", "update-day-title", "update-plan", "set-export-range"].includes(action)) {
       element.addEventListener("input", handleAction);
@@ -1620,6 +1664,7 @@ function handleAction(event) {
     "start-workout-day": () => startWorkout(target.dataset.dayId),
     "select-workout-day": () => selectWorkoutDay(target.value),
     "change-frequency": () => changeProgramFrequency(target.value),
+    "replace-session-exercise": () => replaceSessionExercise(target.dataset.id, target.value),
     "set-export-range": () => setExportRange(target.dataset.field, target.value),
     "export-history-pdf": exportHistoryPdf,
     "apply-recommendation": () => applyRecommendationById(target.dataset.recId),
@@ -1750,6 +1795,7 @@ function finishWorkout() {
       sessionId: session.id,
       exerciseId: item.exerciseId,
       order,
+      temporaryReplacement: Boolean(item.temporaryReplacement),
       skipped: item.skipped,
       rpe: Number(item.rpe),
       comment: item.comment,
@@ -1933,7 +1979,7 @@ function applyRecommendationToProgram(sessionId, items) {
   const day = state.workout_days.find((item) => item.id === session?.workoutDayId);
 
   items.forEach((sessionExercise) => {
-    if (sessionExercise.skipped) return;
+    if (sessionExercise.skipped || sessionExercise.temporaryReplacement) return;
     const sets = setsFor(sessionExercise.id);
     const plannedDone = sets.every((set) => set.done && Number(set.actualReps) >= Number(set.plannedReps));
     const plan = day?.exercises.find((item) => item.exerciseId === sessionExercise.exerciseId);
